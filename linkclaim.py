@@ -46,11 +46,13 @@ def save(data):
         f.write("\n")
 
 
-def ps(script):
-    """Run a PowerShell snippet, return stdout."""
+def ps(script, *, parameters=None):
+    """Run a fixed PowerShell script; pass selected values as process data."""
+    env = None if parameters is None else {**os.environ, **parameters}
+    script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + script
     r = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
     )
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or r.stdout.strip())
@@ -58,36 +60,44 @@ def ps(script):
 
 
 def adapters():
-    """name, MAC, status for every up/disconnected NIC."""
+    """Return connected/disconnected NIC aliases and system-assigned indexes."""
     script = """
-    Get-CimInstance Win32_NetworkAdapter |
-      Where-Object { $_.NetConnectionStatus -in 2,7 -and $_.MACAddress } |
+    $adapters = @(Get-CimInstance Win32_NetworkAdapter -ErrorAction Stop |
+      Where-Object { $_.NetConnectionStatus -in 2,7 -and $_.MACAddress -and $_.NetConnectionID } |
       ForEach-Object {
-        $st = if ($_.NetConnectionStatus -eq 2) {'up'} else {'down'}
-        "{0}|{1}|{2}" -f $_.NetConnectionID, $_.MACAddress, $st
-      }
+        [pscustomobject]@{
+          name = $_.NetConnectionID
+          mac = $_.MACAddress
+          status = if ($_.NetConnectionStatus -eq 2) {'up'} else {'down'}
+          index = $_.InterfaceIndex
+        }
+      })
+    ConvertTo-Json -InputObject $adapters -Compress
     """
-    out = []
-    for line in ps(script).splitlines():
-        parts = line.strip().split("|")
-        if len(parts) == 3:
-            out.append({"name": parts[0], "mac": parts[1], "status": parts[2]})
-    return out
+    return json.loads(ps(script))
 
 
 def set_metric(name, metric):
-    """Set interface metric for all IPv4 routes of an adapter."""
-    script = f"""
-    $i = Get-NetIPInterface -InterfaceAlias '{name}' -AddressFamily IPv4 -ErrorAction SilentlyContinue
-    if ($i) {{ $i | Set-NetIPInterface -InterfaceMetric {metric} -ErrorAction Stop; 'ok' }} else {{ 'missing' }}
+    """Resolve the alias, then use a validated numeric IPv4 interface index."""
+    adapter = find(None, name)
+    if adapter is None:
+        return "missing"
+    index = adapter["index"]
+    if type(index) is not int or not 1 <= index <= 0xffffffff:
+        raise ValueError("invalid interface index")
+    if type(metric) is not int or not 1 <= metric <= 9999:
+        raise ValueError("invalid interface metric")
+    script = """
+    $i = Get-NetIPInterface -InterfaceIndex ([uint32]$env:LINKCLAIM_INTERFACE_INDEX) -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    if ($i) { $i | Set-NetIPInterface -InterfaceMetric ([uint32]$env:LINKCLAIM_METRIC) -ErrorAction Stop; 'ok' } else { 'missing' }
     """
-    return ps(script)
+    return ps(script, parameters={"LINKCLAIM_INTERFACE_INDEX": str(index), "LINKCLAIM_METRIC": str(metric)})
 
 
-def find(data, name):
-    for a in adapters():
-        if a["name"].lower() == name.lower():
-            return a
+def find(_data, name):
+    for adapter in adapters():
+        if adapter["name"].casefold() == name.casefold():
+            return adapter
     return None
 
 
@@ -128,14 +138,12 @@ def cmd_watch(args, data, once=False):
     while True:
         p_up = is_up(data, p)
         s_up = is_up(data, s)
-        if p_up and data.get("owner") != p:
-            set_metric(p, OWNER_METRIC)
+        if p_up and data.get("owner") != p and set_metric(p, OWNER_METRIC) == "ok":
             set_metric(s, STANDBY_METRIC)
             data["owner"] = p
             save(data)
             log(data, "CLAIM", f"{p} took ownership (metric {OWNER_METRIC}); {s} standby ({STANDBY_METRIC})")
-        elif not p_up and s_up and data.get("owner") != s:
-            set_metric(s, OWNER_METRIC)
+        elif not p_up and s_up and data.get("owner") != s and set_metric(s, OWNER_METRIC) == "ok":
             data["owner"] = s
             save(data)
             log(data, "FAILOVER", f"{p} down → {s} promoted (metric {OWNER_METRIC})")
@@ -173,7 +181,9 @@ def cmd_claim(args, data):
         print("specify adapter or run 'init'")
         return
     other = data.get("secondary") if name == data.get("primary") else data.get("primary")
-    set_metric(name, OWNER_METRIC)
+    if set_metric(name, OWNER_METRIC) != "ok":
+        print("error: adapter not found or has no IPv4 interface", file=sys.stderr)
+        return
     if other:
         set_metric(other, STANDBY_METRIC)
     data["owner"] = name
